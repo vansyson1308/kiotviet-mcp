@@ -4,6 +4,8 @@
 //   kiotviet-mcp --http 8787     Streamable HTTP on 127.0.0.1:8787/mcp (bearer KIOTVIET_MCP_TOKEN required)
 //   kiotviet-mcp --demo          built-in demo shop, no KiotViet credentials needed (or KIOTVIET_MCP_DEMO=1)
 //   kiotviet-mcp --read-only     never registers the purchase-order tools
+//   kiotviet-mcp --service-level 0.95  target chance of not selling out before a reorder arrives (0.5-0.995)
+//   kiotviet-mcp --lead-time 2   supplier lead time in days
 // Env: KIOTVIET_CLIENT_ID, KIOTVIET_CLIENT_SECRET, KIOTVIET_RETAILER, KIOTVIET_BRANCH_ID, SHOP_NAME, SHOP_TIMEZONE
 import { createServer } from 'node:http';
 import { randomUUID, timingSafeEqual, createHash } from 'node:crypto';
@@ -23,6 +25,22 @@ const value = (name: string) => {
   return i >= 0 ? argv[i + 1] : undefined;
 };
 
+function numberOption(name: string, env: string): number | undefined {
+  const raw = value(name) ?? process.env[env];
+  if (raw === undefined) return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) {
+    console.error(`${name} must be a number.`);
+    process.exit(1);
+  }
+  return n;
+}
+
+const serverOptions = {
+  serviceLevel: numberOption('--service-level', 'KIOTVIET_SERVICE_LEVEL'),
+  leadTimeDays: numberOption('--lead-time', 'KIOTVIET_LEAD_TIME_DAYS')
+};
+
 function buildSource(): ShopSource {
   if (flag('--demo') || process.env.KIOTVIET_MCP_DEMO === '1') return new DemoSource();
   const { KIOTVIET_CLIENT_ID: clientId, KIOTVIET_CLIENT_SECRET: clientSecret, KIOTVIET_RETAILER: retailer } = process.env;
@@ -39,7 +57,7 @@ async function main(): Promise<void> {
   const source = buildSource();
   const port = value('--http');
   if (!port) {
-    await createKiotVietMcpServer(source).connect(new StdioServerTransport());
+    await createKiotVietMcpServer(source, serverOptions).connect(new StdioServerTransport());
     return;
   }
 
@@ -93,7 +111,7 @@ async function main(): Promise<void> {
       onsessioninitialized: (id) => { sessions.set(id, transport); }
     });
     transport.onclose = () => { if (transport.sessionId) sessions.delete(transport.sessionId); };
-    await createKiotVietMcpServer(source).connect(transport as unknown as Transport);
+    await createKiotVietMcpServer(source, serverOptions).connect(transport as unknown as Transport);
     await transport.handleRequest(req, res, body);
   }).listen(Number(port), '127.0.0.1', () => {
     console.error(`kiotviet-mcp listening on http://127.0.0.1:${port}/mcp`);

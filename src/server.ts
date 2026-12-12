@@ -4,12 +4,28 @@ import { z } from 'zod';
 import type { ProductRow, ShopSource, Snapshot } from './source.js';
 import { shiftDate } from './source.js';
 import { daysLeft, fitSpeech, formatMoney, formatQty, speakList } from './speech.js';
+import type { DemandFit } from './forecast.js';
+import {
+  WEEKDAY_NAMES,
+  daysOfCover,
+  demandQuantile,
+  fitDemand,
+  horizonDemand,
+  orderUpTo,
+  stockoutProbability,
+  upcomingWeekdays,
+  weekdayOf
+} from './forecast.js';
 
 export interface ServerOptions {
   /** Supplier lead time used for reorder suggestions (days). */
   readonly leadTimeDays?: number;
   /** Extra days of cover to order on top of the lead time. */
   readonly coverDays?: number;
+  /** Chance of not running out that reorder quantities aim for (0.5-0.995). */
+  readonly serviceLevel?: number;
+  /** Days of sales history the demand model reads (7-28). */
+  readonly historyDays?: number;
   /** Purchase-order confirmation window in seconds. */
   readonly confirmTtlSeconds?: number;
   readonly now?: () => number;
@@ -25,15 +41,27 @@ interface Draft {
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 const hash = (t: string) => createHash('sha256').update(t).digest('hex');
 
-function avgDaily(s: Snapshot, sku: string, days = 14): number {
-  let total = 0;
-  for (let back = 1; back <= days; back += 1) total += s.sales.get(shiftDate(s.today, -back))?.get(sku)?.qty ?? 0;
-  return total / days;
-}
+const fitCache = new WeakMap<Snapshot, Map<string, DemandFit>>();
 
-function cover(s: Snapshot, p: ProductRow): number | null {
-  const a = avgDaily(s, p.sku);
-  return a > 0 ? Math.round((p.onHand / a) * 10) / 10 : null;
+/** Demand model for one product from the snapshot's daily sales (today, a partial day, is left out). */
+function demandFit(s: Snapshot, sku: string, historyDays: number): DemandFit {
+  let bySku = fitCache.get(s);
+  if (!bySku) {
+    bySku = new Map();
+    fitCache.set(s, bySku);
+  }
+  const cached = bySku.get(`${sku}|${historyDays}`);
+  if (cached) return cached;
+  const qty: number[] = [];
+  const dows: number[] = [];
+  for (let back = historyDays; back >= 1; back -= 1) {
+    const date = shiftDate(s.today, -back);
+    qty.push(s.sales.get(date)?.get(sku)?.qty ?? 0);
+    dows.push(weekdayOf(date));
+  }
+  const fit = fitDemand(qty, dows);
+  bySku.set(`${sku}|${historyDays}`, fit);
+  return fit;
 }
 
 function totals(s: Snapshot, from: string, to: string) {
@@ -58,10 +86,14 @@ function match(products: readonly ProductRow[], query: string): ProductRow[] {
 }
 
 export function createKiotVietMcpServer(source: ShopSource, options: ServerOptions = {}): McpServer {
-  const lead = options.leadTimeDays ?? 2;
+  const lead = Math.min(60, Math.max(1, Math.round(options.leadTimeDays ?? 2)));
   const extra = options.coverDays ?? 7;
   const ttl = options.confirmTtlSeconds ?? 300;
   const now = options.now ?? Date.now;
+  const service = Math.min(0.995, Math.max(0.5, options.serviceLevel ?? 0.95));
+  const history = Math.min(28, Math.max(7, Math.round(options.historyDays ?? 28)));
+  const fitOf = (s: Snapshot, p: ProductRow) => demandFit(s, p.sku, history);
+  const cover = (s: Snapshot, p: ProductRow) => daysOfCover(fitOf(s, p), p.onHand, weekdayOf(s.today));
   const drafts = new Map<string, Draft>();
   const money = (v: number) => formatMoney(v, source.currency);
 
@@ -70,15 +102,23 @@ export function createKiotVietMcpServer(source: ShopSource, options: ServerOptio
     { instructions: `Voice-first tools for ${source.shopName}. content[0].text is written to be spoken aloud (<= 35 words). Purchase orders are two-step: draft, read it back, confirm only after an explicit yes.` }
   );
 
-  // Cover target x forecast - on hand; low items without recent sales refill to 2x the minimum.
+  // Order up to the service-level quantile of demand over lead time + cover days.
+  // Items with no usable sales history that sit at/below the KiotViet minimum refill to 2x the minimum.
   const suggestion = (s: Snapshot, p: ProductRow) => {
-    const need = (lead + extra) * avgDaily(s, p.sku) - p.onHand;
+    const fit = fitOf(s, p);
+    const need = fit.kind === 'none' ? 0 : orderUpTo(fit, weekdayOf(s.today), lead + extra, service) - p.onHand;
     if (need > 0) return Math.ceil(need);
     return p.minQty > 0 && p.onHand <= p.minQty ? Math.max(0, p.minQty * 2 - p.onHand) : 0;
   };
+  const byCover = (s: Snapshot) => (a: ProductRow, b: ProductRow) => (cover(s, a) ?? Infinity) - (cover(s, b) ?? Infinity);
   const lowList = (s: Snapshot) => s.products
     .filter((p) => p.minQty > 0 && p.onHand <= p.minQty)
-    .sort((a, b) => (cover(s, a) ?? Infinity) - (cover(s, b) ?? Infinity));
+    .sort(byCover(s));
+  // At/below the KiotViet minimum, or likely (> 1 - service level) to sell out before an order placed now arrives.
+  const riskOf = (s: Snapshot, p: ProductRow) => stockoutProbability(fitOf(s, p), p.onHand, weekdayOf(s.today), lead);
+  const reorderList = (s: Snapshot) => s.products
+    .filter((p) => (p.minQty > 0 && p.onHand <= p.minQty) || riskOf(s, p) > 1 - service)
+    .sort(byCover(s));
 
   server.registerTool('get_low_stock', {
     title: 'What is running low',
@@ -166,19 +206,74 @@ export function createKiotVietMcpServer(source: ShopSource, options: ServerOptio
 
   server.registerTool('suggest_reorder', {
     title: 'Suggest a reorder',
-    description: `What to reorder now: items at/below minimum. Quantity = (lead time ${lead} + ${extra} days) x 14-day average daily sales - on hand. Read-only.`,
+    description: `What to reorder now: items at/below their minimum, or with more than a ${Math.round((1 - service) * 100)}% chance of selling out within the ${lead}-day lead time. Quantity = the ${Math.round(service * 100)}% quantile of forecast demand over ${lead + extra} days (weekday-aware, sold-out days excluded) - on hand. Read-only.`,
     inputSchema: {},
-    outputSchema: { lines: z.array(z.object({ sku: z.string(), name: z.string(), unit: z.string(), qty: z.number(), est_cost: z.number() })), est_total: z.number() },
+    outputSchema: { lines: z.array(z.object({ sku: z.string(), name: z.string(), unit: z.string(), qty: z.number(), est_cost: z.number(), stockout_risk: z.number() })), est_total: z.number(), service_level: z.number() },
     annotations: READ_ONLY
   }, async () => {
     const s = await source.loadSnapshot();
-    const lines = lowList(s).map((p) => ({ sku: p.sku, name: p.name, unit: p.unit, qty: suggestion(s, p), est_cost: suggestion(s, p) * p.cost })).filter((l) => l.qty > 0);
+    const lines = reorderList(s).map((p) => {
+      const qty = suggestion(s, p);
+      return { sku: p.sku, name: p.name, unit: p.unit, qty, est_cost: qty * p.cost, stockout_risk: Math.round(riskOf(s, p) * 100) / 100 };
+    }).filter((l) => l.qty > 0);
     const total = lines.reduce((n, l) => n + l.est_cost, 0);
     const text = lines.length === 0 ? 'Nothing needs reordering right now.' : fitSpeech([
       `I'd reorder ${speakList(lines.map((l) => `${formatQty(l.qty, l.unit)} of ${l.name}`))}, about ${money(total)}. Shall I draft it?`,
       `I'd reorder ${lines.length} items, about ${money(total)}. Shall I draft it?`
     ]);
-    return { content: [{ type: 'text', text }], structuredContent: { lines, est_total: total } };
+    return { content: [{ type: 'text', text }], structuredContent: { lines, est_total: total, service_level: service } };
+  });
+
+  server.registerTool('forecast_demand', {
+    title: 'Demand forecast for one product',
+    description: 'Expected units sold over the next 1-14 days with a likely range (10th-90th percentile), the busiest weekday, the chance of selling out before then and how many recent days looked sold out. Product by name, code or barcode.',
+    inputSchema: { product: z.string().trim().min(2).max(80), days: z.number().int().min(1).max(14).default(7) },
+    outputSchema: {
+      status: z.enum(['found', 'ambiguous', 'not_found']),
+      forecast: z.object({
+        sku: z.string(), name: z.string(), days: z.number(), kind: z.enum(['smooth', 'intermittent', 'none']),
+        expected_units: z.number(), low_units: z.number(), high_units: z.number(), busiest_day: z.string().nullable(),
+        on_hand: z.number(), days_of_cover: z.number().nullable(), stockout_probability: z.number(), sold_out_days: z.number()
+      }).nullable(),
+      matches: z.array(z.object({ sku: z.string(), name: z.string() }))
+    },
+    annotations: READ_ONLY
+  }, async ({ product, days }) => {
+    const s = await source.loadSnapshot();
+    const found = match(s.products, product);
+    const matches = found.slice(0, 5).map((p) => ({ sku: p.sku, name: p.name }));
+    const first = found[0];
+    if (!first) return { content: [{ type: 'text', text: `I couldn't find "${product}".` }], structuredContent: { status: 'not_found' as const, forecast: null, matches } };
+    if (found.length > 1) {
+      return { content: [{ type: 'text', text: fitSpeech([`Which one: ${speakList(found.map((p) => p.name)).replace(/; and /, ' or ')}?`]) }], structuredContent: { status: 'ambiguous' as const, forecast: null, matches } };
+    }
+    const fit = fitOf(s, first);
+    const today = weekdayOf(s.today);
+    const d = horizonDemand(fit, upcomingWeekdays(today, days));
+    const peak = fit.kind === 'smooth' ? fit.weekday.indexOf(Math.max(...fit.weekday)) : -1;
+    const busiest = peak >= 0 && (fit.weekday[peak] ?? 1) >= 1.1 ? WEEKDAY_NAMES[peak] ?? null : null;
+    const risk = Math.round(stockoutProbability(fit, first.onHand, today, days) * 100) / 100;
+    const f = {
+      sku: first.sku, name: first.name, days, kind: fit.kind,
+      expected_units: Math.round(d.mean * 10) / 10, low_units: demandQuantile(d, 0.1), high_units: demandQuantile(d, 0.9),
+      busiest_day: busiest, on_hand: first.onHand, days_of_cover: cover(s, first), stockout_probability: risk, sold_out_days: fit.censoredDays
+    };
+    const span = days === 1 ? 'tomorrow' : `over the next ${days} days`;
+    let text: string;
+    if (fit.kind === 'none') {
+      text = `${first.name} has had no sales recently, so I can't forecast it.`;
+    } else {
+      const range = f.low_units === f.high_units ? '' : `, likely ${f.low_units} to ${f.high_units}`;
+      const peakText = busiest ? `, busiest on ${busiest}` : '';
+      const riskText = risk >= 0.5 ? ` You'll probably run out, ${daysLeft(f.days_of_cover)}.` : risk >= 0.1 ? ` About a ${Math.round(risk * 100)}% chance of running out.` : '';
+      const soldOut = fit.censoredDays > 0 ? ` It looked sold out on ${fit.censoredDays} recent ${fit.censoredDays === 1 ? 'day' : 'days'}.` : '';
+      text = fitSpeech([
+        `${first.name}: about ${formatQty(d.mean, first.unit)} ${span}${range}${peakText}.${riskText}${soldOut}`,
+        `${first.name}: about ${formatQty(d.mean, first.unit)} ${span}${range}.${riskText}`,
+        `${first.name}: about ${formatQty(d.mean, first.unit)} ${span}.`
+      ]);
+    }
+    return { content: [{ type: 'text', text }], structuredContent: { status: 'found' as const, forecast: f, matches } };
   });
 
   if (source.createPurchaseOrder) {
@@ -192,7 +287,7 @@ export function createKiotVietMcpServer(source: ShopSource, options: ServerOptio
     }, async ({ items }) => {
       const s = await source.loadSnapshot();
       const bySku = new Map(s.products.map((p) => [p.sku, p]));
-      const lines = (items ?? lowList(s).map((p) => ({ sku: p.sku, qty: suggestion(s, p) })))
+      const lines = (items ?? reorderList(s).map((p) => ({ sku: p.sku, qty: suggestion(s, p) })))
         .map((i) => ({ p: bySku.get(i.sku), qty: Math.ceil(i.qty) }))
         .filter((l): l is { p: ProductRow; qty: number } => l.p !== undefined && l.qty > 0)
         .map(({ p, qty }) => ({ sku: p.sku, name: p.name, unit: p.unit, qty, cost: p.cost }));
