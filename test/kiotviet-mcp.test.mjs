@@ -55,8 +55,8 @@ test('KiotVietClient: token exchange once, Retailer header, pagination with incl
 test('demo source: every tool answers in <= 35 spoken words', async () => {
   const client = await connect(new DemoSource('2026-09-25'));
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map((t) => t.name).sort(), ['confirm_purchase_order', 'create_purchase_order_draft', 'get_low_stock', 'get_sales_summary', 'get_stock_level', 'get_top_movers', 'suggest_reorder']);
-  for (const [name, args] of [['get_low_stock', {}], ['get_stock_level', { product: 'milk' }], ['get_sales_summary', { period: 'yesterday' }], ['get_top_movers', {}], ['suggest_reorder', {}]]) {
+  assert.deepEqual(tools.map((t) => t.name).sort(), ['confirm_purchase_order', 'create_purchase_order_draft', 'forecast_demand', 'get_low_stock', 'get_sales_summary', 'get_stock_level', 'get_top_movers', 'suggest_reorder']);
+  for (const [name, args] of [['get_low_stock', {}], ['get_stock_level', { product: 'milk' }], ['get_sales_summary', { period: 'yesterday' }], ['get_top_movers', {}], ['suggest_reorder', {}], ['forecast_demand', { product: 'milk' }], ['forecast_demand', { product: 'coffee', days: 3 }]]) {
     const r = await client.callTool({ name, arguments: args });
     assert.ok(!r.isError, `${name}: ${r.content[0].text}`);
     assert.ok(countWords(r.content[0].text) <= 35, `${name}: ${r.content[0].text}`);
